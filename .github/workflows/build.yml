@@ -1,109 +1,211 @@
-name: build-llamacpp-rocm-rdna-boosts
+name: Build llama.cpp + ROCm + rdna-boosts (Windows, gfx1200)
+
+# Trimmed from lemonade-sdk/llamacpp-rocm: Windows only, one GPU target
+# (gfx1200 = RX 9060 XT), no qualification/Tier-1 jobs, plus the
+# stew675/llama-cpp-rdna-boosts patch series applied before the build.
 
 on:
   workflow_dispatch:
     inputs:
       llamacpp_ref:
-        description: "llama.cpp ref to patch (master or a commit)"
+        description: "llama.cpp branch/tag/commit to patch"
         default: "master"
-      gfx_target:
-        default: "gfx1200"
-      rocm_family:
-        default: "gfx120X-all"
+      fallback:
+        description: "If the patches fail on that ref, fall back to the patch set's validated fork point"
+        type: boolean
+        default: true
+      rocm_version:
+        description: "TheRock ROCm version (stable channel)"
+        default: "10.2.0"
+      rocm_url:
+        description: "Optional full tarball URL; overrides rocm_version (use for a nightly)"
+        default: ""
+      create_release:
+        description: "Publish a GitHub release with the zip"
+        type: boolean
+        default: true
   schedule:
-    - cron: "0 13 * * 0"        # weekly, Sunday 13:00 UTC
+    - cron: "0 13 * * 0"   # weekly, Sunday 13:00 UTC
 
 permissions:
   contents: write
 
+env:
+  GFX_TARGET:      gfx1200        # RX 9060 XT
+  TARBALL_TARGET:  gfx120X-all    # TheRock tarball family that contains gfx1200
+  REF:             ${{ inputs.llamacpp_ref || 'master' }}
+  FALLBACK:        ${{ inputs.fallback == false && 'false' || 'true' }}
+  ROCM_VERSION:    ${{ inputs.rocm_version || '10.2.0' }}
+  ROCM_URL:        ${{ inputs.rocm_url || 'https://rocm.nightlies.amd.com/tarball/therock-dist-windows-gfx120X-all-7.14.0a20260611.tar.gz' }}
+  GH_TOKEN:        ${{ github.token }}
+
 jobs:
-  build:
+  build-windows:
+    # Pinned to windows-2022 (VS 2022). windows-latest moved to VS 2026 / MSVC 14.51,
+    # whose <cmath> breaks ROCm clang's HIP math wrappers (llama.cpp#22570).
     runs-on: windows-2022
-    env:
-      REF:    ${{ inputs.llamacpp_ref || 'master' }}
-      GFX:    ${{ inputs.gfx_target   || 'gfx1200' }}
-      FAMILY: ${{ inputs.rocm_family  || 'gfx120X-all' }}
-      GH_TOKEN: ${{ github.token }}
+    timeout-minutes: 240
+
     steps:
-      - uses: actions/checkout@v4
-        with: { repository: stew675/llama-cpp-rdna-boosts, path: boosts }
+    # Keep line endings exactly as in the repos, or `git am` can fail on CRLF.
+    - name: Disable line-ending conversion
+      shell: bash
+      run: git config --global core.autocrlf false
 
-      - uses: actions/checkout@v4
-        with: { repository: ggml-org/llama.cpp, path: llama.cpp, fetch-depth: 0 }
+    - name: Checkout rdna-boosts patches
+      uses: actions/checkout@v4
+      with:
+        repository: stew675/llama-cpp-rdna-boosts
+        path: boosts
 
-      - name: Apply patches (fall back to the validated fork point)
-        shell: bash
-        run: |
-          FORK=$(jq -r .base boosts/release.json)
-          cd llama.cpp
-          git config user.name ci && git config user.email ci@example.com
-          git config rerere.enabled true
-          TARGET=$(git rev-parse --verify -q "origin/$REF" || git rev-parse "$REF")
-          git checkout -q --detach "$TARGET"
-          if ! git am -3 ../boosts/patches/0*.patch; then
-            git am --abort || true
-            echo "::warning::Patches failed on $REF, falling back to $FORK"
+    - name: Checkout llama.cpp (full history)
+      uses: actions/checkout@v4
+      with:
+        repository: ggml-org/llama.cpp
+        path: llama.cpp
+        fetch-depth: 0
+
+    - name: Apply rdna-boosts patches
+      shell: bash
+      run: |
+        FORK=$(jq -r .base boosts/release.json)
+        cd llama.cpp
+        git config user.name ci
+        git config user.email ci@example.com
+        git config core.longpaths true
+        git config rerere.enabled true
+        TARGET=$(git rev-parse --verify -q "origin/$REF" || git rev-parse "$REF")
+        git checkout -q --detach "$TARGET"
+        if ! git am -3 ../boosts/patches/0*.patch; then
+          git am --abort || true
+          if [ "$FALLBACK" = "true" ]; then
+            echo "::warning::Patches failed on $REF, falling back to fork point $FORK"
             git checkout -q --detach "$FORK"
             git am -3 ../boosts/patches/0*.patch
+          else
+            echo "::error::Patches do not apply to $REF"
+            exit 1
           fi
-          echo "LLAMA_SHA=$(git rev-parse --short=9 HEAD~14)" >> $GITHUB_ENV
+        fi
+        echo "LLAMA_SHA=$(git rev-parse --short=9 HEAD~14)" >> "$GITHUB_ENV"
+        echo "BOOSTS_SHA=$(git -C ../boosts rev-parse --short=9 HEAD)" >> "$GITHUB_ENV"
+        git log --oneline -16
 
-      - name: Download latest TheRock ROCm nightly
-        shell: pwsh
-        run: |
-          $base = "https://rocm.nightlies.amd.com/tarball-multi-arch/"
-          $links = (Invoke-WebRequest $base).Links.href | ForEach-Object { Split-Path $_ -Leaf }
-          $f = $links | Where-Object { $_ -match "^therock-dist-windows-$($env:FAMILY)-.*\.tar\.gz$" -and $_ -notmatch "tests" } |
-               Sort-Object | Select-Object -Last 1
-          if (-not $f) { throw "No ROCm tarball found for $($env:FAMILY)" }
-          "ROCM_FILE=$f" | Out-File -Append $env:GITHUB_ENV
-          Invoke-WebRequest "$base$f" -OutFile rocm.tar.gz
-          New-Item -ItemType Directory C:\opt\rocm | Out-Null
-          tar -xzf rocm.tar.gz -C C:\opt\rocm --strip-components=1
+    - name: Download and extract ROCm (TheRock)
+      shell: pwsh
+      run: |
+        $url = $env:ROCM_URL
+        if (-not $url) {
+          $url = "https://stable.repo.amd.com/rocm/core/tarball/therock-dist-windows-$($env:TARBALL_TARGET)-$($env:ROCM_VERSION).tar.gz"
+        }
+        "ROCM_FILE=$(Split-Path $url -Leaf)" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+        Write-Host "Downloading $url"
+        curl.exe -fL --retry 5 --retry-all-errors --retry-delay 15 -o rocm.tar.gz $url
+        if ($LASTEXITCODE) { throw "ROCm download failed: $url" }
+        New-Item -ItemType Directory -Force C:\opt\rocm | Out-Null
+        tar -xzf rocm.tar.gz -C C:\opt\rocm --strip-components=1
+        if ($LASTEXITCODE) { throw "ROCm extraction failed" }
+        Remove-Item -Force rocm.tar.gz
+        Get-ChildItem C:\opt\rocm -Force | Select-Object -First 30 Name
 
-      - uses: ilammy/msvc-dev-cmd@v1
+    - name: Install Ninja
+      shell: pwsh
+      run: python -m pip install ninja
 
-      - name: Build
-        shell: bash
-        run: |
-          export HIP_PATH=C:/opt/rocm HIP_PLATFORM=amd
-          export PATH="/c/opt/rocm/lib/llvm/bin:/c/opt/rocm/bin:$PATH"
-          cd llama.cpp
-          cmake -B build -G Ninja \
-            -DCMAKE_C_COMPILER="C:/opt/rocm/lib/llvm/bin/clang.exe" \
-            -DCMAKE_CXX_COMPILER="C:/opt/rocm/lib/llvm/bin/clang++.exe" \
-            -DCMAKE_CXX_FLAGS="-IC:/opt/rocm/include" \
-            -DCMAKE_BUILD_TYPE=Release -DGPU_TARGETS="$GFX" \
-            -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_TESTS=OFF \
-            -DGGML_HIP=ON -DGGML_OPENMP=OFF -DGGML_NATIVE=OFF \
-            -DGGML_HIP_ROCWMMA_FATTN=OFF -DLLAMA_BUILD_BORINGSSL=ON
-          cmake --build build -j
+    - name: Set up MSVC environment
+      uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Bundle ROCm runtime
-        shell: pwsh
-        run: |
-          $dst = "dist"; New-Item -ItemType Directory $dst | Out-Null
-          Copy-Item llama.cpp\build\bin\* $dst -Recurse
-          Copy-Item C:\opt\rocm\bin\*.dll $dst
-          foreach ($d in "rocblas","hipblaslt") {
-            $src = "C:\opt\rocm\bin\$d"
-            if (Test-Path $src) {
-              Get-ChildItem $src -Recurse -File |
-                Where-Object { $_.Name -notmatch 'gfx\d' -or $_.Name -match $env:GFX } |
-                ForEach-Object {
-                  $rel = $_.FullName.Substring($src.Length)
-                  $out = Join-Path "$dst\$d" $rel
-                  New-Item -ItemType Directory -Force (Split-Path $out) | Out-Null
-                  Copy-Item $_.FullName $out
-                }
-            }
-          }
-          7z a -tzip "llamacpp-rocm-rdna-boosts-windows-$($env:GFX).zip" ".\$dst\*"
+    - name: Build llama.cpp (HIP)
+      shell: cmd
+      run: |
+        set HIP_PATH=C:\opt\rocm
+        set HIP_PLATFORM=amd
+        set PATH=%HIP_PATH%\lib\llvm\bin;%HIP_PATH%\bin;C:\Strawberry\perl\bin;%PATH%
 
-      - name: Publish release
-        shell: pwsh
-        run: |
-          $tag = "rdna-$(Get-Date -Format yyyyMMdd)-$($env:GITHUB_RUN_NUMBER)"
-          $notes = "llama.cpp base: $($env:LLAMA_SHA)`nROCm: $($env:ROCM_FILE)`nPatches: stew675/llama-cpp-rdna-boosts"
-          gh release create $tag "llamacpp-rocm-rdna-boosts-windows-$($env:GFX).zip" `
-            --repo $env:GITHUB_REPOSITORY --title $tag --notes $notes
+        cd llama.cpp
+        cmake -B build -G Ninja ^
+          -DCMAKE_C_COMPILER="C:\opt\rocm\lib\llvm\bin\clang.exe" ^
+          -DCMAKE_CXX_COMPILER="C:\opt\rocm\lib\llvm\bin\clang++.exe" ^
+          -DCMAKE_CXX_FLAGS="-IC:\opt\rocm\include" ^
+          -DCMAKE_CROSSCOMPILING=ON ^
+          -DCMAKE_BUILD_TYPE=Release ^
+          -DGPU_TARGETS="%GFX_TARGET%" ^
+          -DBUILD_SHARED_LIBS=ON ^
+          -DLLAMA_BUILD_TESTS=OFF ^
+          -DGGML_HIP=ON ^
+          -DGGML_OPENMP=OFF ^
+          -DGGML_HIP_ROCWMMA_FATTN=OFF ^
+          -DLLAMA_BUILD_BORINGSSL=ON ^
+          -DGGML_NATIVE=OFF ^
+          -DGGML_STATIC=OFF ^
+          -DCMAKE_SYSTEM_NAME=Windows
+        if errorlevel 1 exit /b 1
+
+        cmake --build build -j %NUMBER_OF_PROCESSORS%
+        if errorlevel 1 exit /b 1
+
+    # Same runtime files Lemonade's workflow bundles, so the zip runs without a ROCm install.
+    - name: Bundle ROCm runtime
+      shell: pwsh
+      run: |
+        $bin  = "llama.cpp\build\bin"
+        $rocm = "C:\opt\rocm\bin"
+        if (-not (Test-Path "$bin\llama-server.exe")) { throw "llama-server.exe was not built" }
+
+        $patterns = @(
+          "amdhip64*.dll", "rocm_kpack.dll", "amd_comgr*.dll",
+          "libhipblas.dll", "hipblas.dll", "rocblas.dll", "rocsolver.dll",
+          "hipblaslt.dll", "libhipblaslt.dll", "origami.dll", "libtensilelite-host.dll"
+        )
+        foreach ($p in $patterns) {
+          $found = Get-ChildItem -Path $rocm -Filter $p -ErrorAction SilentlyContinue
+          if ($found) { $found | ForEach-Object { Copy-Item $_.FullName $bin; Write-Host "Copied $($_.Name)" } }
+          else { Write-Host "Warning: no file matching $p" }
+        }
+
+        foreach ($d in @(@("$rocm\rocblas\library","$bin\rocblas\library"),
+                         @("$rocm\hipblaslt\library","$bin\hipblaslt\library"),
+                         @("C:\opt\rocm\.kpack","$bin\.kpack"))) {
+          if (Test-Path $d[0]) {
+            New-Item -ItemType Directory -Force (Split-Path $d[1]) | Out-Null
+            Copy-Item $d[0] $d[1] -Recurse -Force
+            Write-Host "Copied folder $($d[0])"
+          } else { Write-Host "Warning: folder not found: $($d[0])" }
+        }
+
+        foreach ($required in "amdhip64*.dll","rocblas.dll") {
+          if (-not (Get-ChildItem $bin -Filter $required)) { throw "Missing required runtime file: $required" }
+        }
+        Copy-Item llama.cpp\LICENSE "$bin\LICENSE"
+
+    # Runner has no GPU, so this only proves the exe and DLLs load.
+    - name: Smoke test (loads without a GPU)
+      continue-on-error: true
+      shell: pwsh
+      run: |
+        $env:PATH = "$PWD\llama.cpp\build\bin;$env:PATH"
+        & "llama.cpp\build\bin\llama-server.exe" --version
+
+    - name: Package
+      shell: pwsh
+      run: |
+        $zip = "llamacpp-rocm-rdna-boosts-windows-$($env:GFX_TARGET).zip"
+        7z a -tzip $zip ".\llama.cpp\build\bin\*"
+        "ZIP_NAME=$zip" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+        Get-Item $zip | Select-Object Name, @{n="MB";e={[math]::Round($_.Length/1MB)}}
+
+    - name: Upload workflow artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: llamacpp-rocm-rdna-boosts-windows-${{ env.GFX_TARGET }}
+        path: ${{ env.ZIP_NAME }}
+        compression-level: 0
+        retention-days: 30
+
+    - name: Publish release
+      if: ${{ github.event_name == 'schedule' || inputs.create_release }}
+      shell: pwsh
+      run: |
+        $tag = "rdna-$(Get-Date -Format yyyyMMdd)-$($env:GITHUB_RUN_NUMBER)"
+        $notes = "Target: $($env:GFX_TARGET)`nllama.cpp base commit: $($env:LLAMA_SHA)`nrdna-boosts: $($env:BOOSTS_SHA)`nROCm: $($env:ROCM_FILE)"
+        gh release create $tag $env:ZIP_NAME --repo $env:GITHUB_REPOSITORY --title $tag --notes $notes
