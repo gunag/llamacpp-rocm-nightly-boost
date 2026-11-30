@@ -127,8 +127,10 @@ jobs:
       shell: bash
       run: |
         cd llama.cpp
-        git apply ../boosts/../patches/0001-fix-kv-region-windows-includes.patch \
-          || git apply patches/0001-fix-kv-region-windows-includes.patch
+        PATCH="$GITHUB_WORKSPACE/0001-fix-kv-region-windows-includes.patch"
+        echo "Applying: $PATCH"
+        test -f "$PATCH" || { echo "patch file missing at $PATCH"; ls -la "$GITHUB_WORKSPACE"; exit 1; }
+        git apply -v "$PATCH"
           
     - name: Download and extract ROCm (TheRock)
       shell: pwsh
