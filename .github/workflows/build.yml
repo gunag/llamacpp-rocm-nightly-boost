@@ -123,6 +123,13 @@ jobs:
         echo "Patched tree: $(git rev-parse 'HEAD^{tree}')   (the release page lists the canonical tree to compare)"
         git log --oneline -25
 
+    - name: Apply Windows build fix (missing <stdexcept>/<algorithm>)
+      shell: bash
+      run: |
+        cd llama.cpp
+        git apply ../boosts/../patches/0001-fix-kv-region-windows-includes.patch \
+          || git apply patches/0001-fix-kv-region-windows-includes.patch
+          
     - name: Download and extract ROCm (TheRock)
       shell: pwsh
       run: |
