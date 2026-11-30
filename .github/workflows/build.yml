@@ -8,12 +8,15 @@ on:
   workflow_dispatch:
     inputs:
       llamacpp_ref:
-        description: "llama.cpp branch/tag/commit to patch"
-        default: "master"
+        description: "Blank = the patch set's validated fork point (recommended). Or a branch/commit to try (experimental)."
+        default: ""
       fallback:
-        description: "If the patches fail on that ref, fall back to the patch set's validated fork point"
+        description: "Only for an experimental llamacpp_ref: if patches fail there, use the validated fork point instead"
         type: boolean
         default: true
+      boosts_ref:
+        description: "rdna-boosts tag/branch (blank = latest published release, e.g. v18-919794500-r383)"
+        default: ""
       rocm_version:
         description: "TheRock ROCm version (stable channel)"
         default: "10.2.0"
@@ -33,10 +36,10 @@ permissions:
 env:
   GFX_TARGET:      gfx1200        # RX 9060 XT
   TARBALL_TARGET:  gfx120X-all    # TheRock tarball family that contains gfx1200
-  REF:             ${{ inputs.llamacpp_ref || 'master' }}
+  REF:             ${{ inputs.llamacpp_ref || '' }}
   FALLBACK:        ${{ inputs.fallback == false && 'false' || 'true' }}
   ROCM_VERSION:    ${{ inputs.rocm_version || '10.2.0' }}
-  ROCM_URL:        ${{ inputs.rocm_url || 'https://rocm.nightlies.amd.com/tarball/therock-dist-windows-gfx120X-all-7.14.0a20260611.tar.gz' }}
+  ROCM_URL:        ${{ inputs.rocm_url || 'https://rocm.nightlies.amd.com/tarball/therock-dist-windows-gfx120X-all-7.14.0a20260612.tar.gz' }}
   GH_TOKEN:        ${{ github.token }}
 
 jobs:
@@ -52,10 +55,23 @@ jobs:
       shell: bash
       run: git config --global core.autocrlf false
 
+    # Default to the latest *published release*, not main (main can be ahead of any release).
+    - name: Resolve rdna-boosts release
+      id: boosts
+      shell: bash
+      run: |
+        TAG="${{ inputs.boosts_ref }}"
+        if [ -z "$TAG" ]; then
+          TAG=$(gh api repos/stew675/llama-cpp-rdna-boosts/releases/latest --jq .tag_name)
+        fi
+        echo "Using rdna-boosts ref: $TAG"
+        echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
     - name: Checkout rdna-boosts patches
       uses: actions/checkout@v4
       with:
         repository: stew675/llama-cpp-rdna-boosts
+        ref: ${{ steps.boosts.outputs.tag }}
         path: boosts
 
     - name: Checkout llama.cpp (full history)
@@ -74,22 +90,38 @@ jobs:
         git config user.email ci@example.com
         git config core.longpaths true
         git config rerere.enabled true
-        TARGET=$(git rev-parse --verify -q "origin/$REF" || git rev-parse "$REF")
-        git checkout -q --detach "$TARGET"
-        if ! git am -3 ../boosts/patches/0*.patch; then
-          git am --abort || true
-          if [ "$FALLBACK" = "true" ]; then
-            echo "::warning::Patches failed on $REF, falling back to fork point $FORK"
-            git checkout -q --detach "$FORK"
-            git am -3 ../boosts/patches/0*.patch
-          else
-            echo "::error::Patches do not apply to $REF"
-            exit 1
+
+        # Supported route: the author's own script at the validated fork point.
+        apply_supported() {
+          git checkout -q --detach "$FORK"
+          BASE=$(git rev-parse --short=9 HEAD)
+          bash ../boosts/scripts/apply-all.sh .
+        }
+
+        if [ -z "$REF" ]; then
+          apply_supported
+        else
+          # Experimental: try the patch files on another llama.cpp ref.
+          TARGET=$(git rev-parse --verify -q "origin/$REF" || git rev-parse "$REF")
+          git checkout -q --detach "$TARGET"
+          BASE=$(git rev-parse --short=9 HEAD)
+          if ! git am -3 ../boosts/patches/0*.patch; then
+            git am --abort || true
+            if [ "$FALLBACK" = "true" ]; then
+              echo "::warning::Patches failed on $REF, falling back to fork point $FORK"
+              apply_supported
+            else
+              echo "::error::Patches do not apply to $REF"
+              exit 1
+            fi
           fi
         fi
-        echo "LLAMA_SHA=$(git rev-parse --short=9 HEAD~14)" >> "$GITHUB_ENV"
+
+        echo "LLAMA_SHA=$BASE" >> "$GITHUB_ENV"
+        echo "BOOSTS_TAG=${{ steps.boosts.outputs.tag }}" >> "$GITHUB_ENV"
         echo "BOOSTS_SHA=$(git -C ../boosts rev-parse --short=9 HEAD)" >> "$GITHUB_ENV"
-        git log --oneline -16
+        echo "Patched tree: $(git rev-parse 'HEAD^{tree}')   (the release page lists the canonical tree to compare)"
+        git log --oneline -25
 
     - name: Download and extract ROCm (TheRock)
       shell: pwsh
@@ -207,5 +239,5 @@ jobs:
       shell: pwsh
       run: |
         $tag = "rdna-$(Get-Date -Format yyyyMMdd)-$($env:GITHUB_RUN_NUMBER)"
-        $notes = "Target: $($env:GFX_TARGET)`nllama.cpp base commit: $($env:LLAMA_SHA)`nrdna-boosts: $($env:BOOSTS_SHA)`nROCm: $($env:ROCM_FILE)"
+        $notes = "Target: $($env:GFX_TARGET)`nllama.cpp base commit: $($env:LLAMA_SHA)`nrdna-boosts: $($env:BOOSTS_TAG) ($($env:BOOSTS_SHA))`nROCm: $($env:ROCM_FILE)"
         gh release create $tag $env:ZIP_NAME --repo $env:GITHUB_REPOSITORY --title $tag --notes $notes
