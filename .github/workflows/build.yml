@@ -81,6 +81,13 @@ jobs:
         path: llama.cpp
         fetch-depth: 0
 
+    - name: Checkout this repo (for the fix patch)
+      uses: actions/checkout@v4
+
+    - name: Disable line-ending conversion
+      shell: bash
+      run: git config --global core.autocrlf false
+
     - name: Apply rdna-boosts patches
       shell: bash
       run: |
@@ -125,12 +132,9 @@ jobs:
 
     - name: Apply Windows build fix (missing <stdexcept>/<algorithm>)
       shell: bash
+      working-directory: llama.cpp
       run: |
-        cd llama.cpp
-        PATCH="$GITHUB_WORKSPACE/0001-fix-kv-region-windows-includes.patch"
-        echo "Applying: $PATCH"
-        test -f "$PATCH" || { echo "patch file missing at $PATCH"; ls -la "$GITHUB_WORKSPACE"; exit 1; }
-        git apply -v "$PATCH"
+        git apply -v "$GITHUB_WORKSPACE/0001-fix-kv-region-windows-includes.patch"
           
     - name: Download and extract ROCm (TheRock)
       shell: pwsh
