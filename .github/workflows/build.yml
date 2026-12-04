@@ -152,8 +152,13 @@ jobs:
       shell: bash
       working-directory: llama.cpp
       run: |
-        git apply -v "$GITHUB_WORKSPACE/0001-fix-kv-region-windows-includes.patch"
-
+        P="$GITHUB_WORKSPACE/0001-fix-kv-region-windows-includes.patch"
+        echo "--- patch as committed (^M = CR, \$ = end of line) ---"
+        cat -A "$P" | head -80
+        sed 's/\r$//' "$P" > "$RUNNER_TEMP/fix.patch"
+        git apply --check --recount --ignore-whitespace -v "$RUNNER_TEMP/fix.patch"
+        git apply --recount --ignore-whitespace -v "$RUNNER_TEMP/fix.patch"
+        
     - name: Download and extract ROCm (TheRock)
       shell: pwsh
       run: |
