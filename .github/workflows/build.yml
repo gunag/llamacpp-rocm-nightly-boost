@@ -39,7 +39,7 @@ env:
   REF:             ${{ inputs.llamacpp_ref || '' }}
   FALLBACK:        ${{ inputs.fallback == false && 'false' || 'true' }}
   ROCM_VERSION:    ${{ inputs.rocm_version || '10.2.0' }}
-  ROCM_URL:        ${{ inputs.rocm_url || 'https://nightly.repo.amd.com/rocm/core/tarball/therock-dist-windows-gfx120X-all-10.3.0a20261129.tar.gz' }}
+  ROCM_URL:        ${{ inputs.rocm_url || 'https://nightly.repo.amd.com/rocm/core/tarball/therock-dist-windows-gfx120X-all-10.4.0a20261204.tar.gz' }}
   GH_TOKEN:        ${{ github.token }}
 
 jobs:
