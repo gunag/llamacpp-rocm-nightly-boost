@@ -152,12 +152,30 @@ jobs:
       shell: bash
       working-directory: llama.cpp
       run: |
-        P="$GITHUB_WORKSPACE/0001-fix-kv-region-windows-includes.patch"
-        echo "--- patch as committed (^M = CR, \$ = end of line) ---"
-        cat -A "$P" | head -80
-        sed 's/\r$//' "$P" > "$RUNNER_TEMP/fix.patch"
-        git apply --check --recount --ignore-whitespace -v "$RUNNER_TEMP/fix.patch"
-        git apply --recount --ignore-whitespace -v "$RUNNER_TEMP/fix.patch"
+        F=src/llama-kv-region.cpp
+        test -f "$F" || { echo "::error::$F not found"; exit 1; }
+
+        echo "--- includes before ---"
+        grep -n '^#include' "$F"
+
+        for H in stdexcept algorithm; do
+          if grep -q "^#include <$H>" "$F"; then
+            echo "<$H> already included"
+          else
+            # insert after the <cstring> include (falls back to before the first #include)
+            if grep -q '^#include <cstring>' "$F"; then
+              sed -i "0,/^#include <cstring>/s//#include <cstring>\n#include <$H>/" "$F"
+            else
+              sed -i "0,/^#include/s//#include <$H>\n#include/" "$F"
+            fi
+            echo "added <$H>"
+          fi
+        done
+
+        echo "--- includes after ---"
+        grep -n '^#include' "$F"
+        grep -q '^#include <stdexcept>' "$F" && grep -q '^#include <algorithm>' "$F" \
+          || { echo "::error::include fix did not apply"; exit 1; }
         
     - name: Download and extract ROCm (TheRock)
       shell: pwsh
