@@ -1,0 +1,136 @@
+name: Build llama.cpp RDNA4 boosts (Windows, gfx1200)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+env:
+  GPU_TARGET: gfx1200
+  VENV: ${{ github.workspace }}\build-venv-rocm
+  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  AMD_INDEX: https://stable.repo.amd.com/rocm/whl-next/
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Resolve latest versions
+        id: versions
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BOOST_TAG=$(gh api repos/stew675/llama-cpp-rdna-boosts/releases/latest --jq .tag_name)
+          echo "rdna-boosts release: $BOOST_TAG"
+          echo "boost_tag=$BOOST_TAG" >> "$GITHUB_OUTPUT"
+
+          BASE_SHORT=$(curl -fsSL "https://raw.githubusercontent.com/stew675/llama-cpp-rdna-boosts/$BOOST_TAG/release.json" |
+            python -c "import json,sys; print(json.load(sys.stdin)['base'])")
+          BASE_FULL=$(gh api "repos/ggml-org/llama.cpp/commits/$BASE_SHORT" --jq .sha)
+          echo "upstream base: $BASE_FULL"
+          echo "base_commit=$BASE_FULL" >> "$GITHUB_OUTPUT"
+
+          ROCM_VER=$(python -m pip index versions rocm --index-url "$AMD_INDEX" 2>&1 |
+            grep -m1 '^rocm (' |
+            sed -E 's/^rocm \(([^,)]+).*/\1/' |
+            tr -d '[:space:]')
+          echo "ROCm SDK: $ROCM_VER"
+          echo "rocm_version=$ROCM_VER" >> "$GITHUB_OUTPUT"
+
+      - name: Create ROCm build venv
+        shell: pwsh
+        env:
+          ROCM_VERSION: ${{ steps.versions.outputs.rocm_version }}
+        run: |
+          python -m venv "$env:VENV"
+          & "$env:VENV\Scripts\python.exe" -m pip install --upgrade pip
+          & "$env:VENV\Scripts\python.exe" -m pip install --index-url $env:AMD_INDEX `
+            "rocm==$env:ROCM_VERSION" `
+            "rocm-sdk-core==$env:ROCM_VERSION" `
+            "rocm-sdk-devel==$env:ROCM_VERSION" `
+            "rocm-sdk-libraries==$env:ROCM_VERSION" `
+            "rocm-sdk-device-$env:GPU_TARGET==$env:ROCM_VERSION" `
+            "cmake" "ninja"
+          if ($LASTEXITCODE -ne 0) { throw 'ROCm SDK install failed' }
+          & "$env:VENV\Scripts\rocm-sdk.exe" init
+          if ($LASTEXITCODE -ne 0) { throw 'rocm-sdk init failed' }
+
+      - name: Fetch pinned sources
+        shell: pwsh
+        env:
+          BASE_COMMIT: ${{ steps.versions.outputs.base_commit }}
+          BOOST_TAG: ${{ steps.versions.outputs.boost_tag }}
+        run: |
+          git config --global user.email "builder@github.actions"
+          git config --global user.name "GitHub Actions"
+          git init llama-cpp-upstream
+          git -C llama-cpp-upstream remote add origin https://github.com/ggml-org/llama.cpp
+          git -C llama-cpp-upstream fetch --depth 1 origin $env:BASE_COMMIT
+          if ($LASTEXITCODE -ne 0) { throw 'upstream fetch failed' }
+          git -C llama-cpp-upstream checkout FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'upstream checkout failed' }
+          git clone --depth 1 --branch $env:BOOST_TAG https://github.com/stew675/llama-cpp-rdna-boosts.git rdna-boosts
+          if ($LASTEXITCODE -ne 0) { throw 'rdna-boosts clone failed' }
+
+      - name: Apply rdna-boosts patch set
+        shell: bash
+        run: |
+          set -euo pipefail
+          LLAMA=$(cygpath -u "$GITHUB_WORKSPACE/llama-cpp-upstream")
+          RDNA=$(cygpath -u "$GITHUB_WORKSPACE/rdna-boosts")
+          bash "$RDNA/scripts/apply-all.sh" "$LLAMA" "$RDNA"
+          TREE=$(git -C "$LLAMA" rev-parse 'HEAD^{tree}')
+          EXPECTED=$(python -c "import json;print(json.load(open(r'$GITHUB_WORKSPACE/rdna-boosts/release.json'))['tree'])")
+          echo "applied tree: $TREE"
+          echo "expected tree: $EXPECTED"
+          test "$TREE" = "$EXPECTED"
+
+      - name: Set up MSVC lib/mt wrappers
+        shell: pwsh
+        run: ./scripts/setup-msvc-tools.ps1 -VenvPath $env:VENV
+
+      - name: Configure and build
+        shell: pwsh
+        run: |
+          $devel = Join-Path $env:VENV 'Lib\site-packages\_rocm_sdk_devel'
+          $env:HIP_PATH = $devel
+          $env:CC = Join-Path $env:VENV 'Scripts\amdclang.exe'
+          $env:CXX = Join-Path $env:VENV 'Scripts\amdclang++.exe'
+          $env:RC = Join-Path $env:VENV 'Scripts\amdclang.exe'
+          $env:PATH = (Join-Path $env:VENV 'Scripts') + ';' + $env:PATH
+          Push-Location llama-cpp-upstream
+          cmake -B build -G Ninja -DGGML_HIP=ON -DGGML_HIP_RCCL=0 -DGGML_HIP_GRAPHS=ON -DGGML_NATIVE=1 "-DGPU_TARGETS=$env:GPU_TARGET" -DCMAKE_BUILD_TYPE=Release "-DCMAKE_PREFIX_PATH=$devel" -DCMAKE_AR=lib
+          if ($LASTEXITCODE -ne 0) { throw 'cmake configure failed' }
+          cmake --build build --target llama-server llama-cli
+          if ($LASTEXITCODE -ne 0) { throw 'build failed' }
+          Pop-Location
+
+      - name: Package backend
+        shell: pwsh
+        env:
+          BOOST_TAG: ${{ steps.versions.outputs.boost_tag }}
+          BASE_COMMIT: ${{ steps.versions.outputs.base_commit }}
+          ROCM_VERSION: ${{ steps.versions.outputs.rocm_version }}
+        run: |
+          $bin = Join-Path $env:GITHUB_WORKSPACE 'llama-cpp-upstream\build\bin'
+          $develBin = Join-Path $env:VENV 'Lib\site-packages\_rocm_sdk_devel\bin'
+          $out = Join-Path $env:GITHUB_WORKSPACE 'artifact'
+          $release = Get-Content (Join-Path $env:GITHUB_WORKSPACE 'rdna-boosts\release.json') -Raw | ConvertFrom-Json
+          $llamaVersion = (& (Join-Path $bin 'llama-server.exe') --version 2>&1 | Select-Object -First 1) -replace '.*version:\s*', ''
+          ./scripts/package-backend.ps1 -BinDir $bin -DevelBin $develBin -OutputDir $out `
+            -Version $env:BOOST_TAG -Date (Get-Date -Format yyyyMMdd) `
+            -BaseCommit $env:BASE_COMMIT -ReleaseTree $release.tree `
+            -RocmVersion $env:ROCM_VERSION -LlamaVersion $llamaVersion
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: llama-rocm-boost-${{ steps.versions.outputs.boost_tag }}-gfx1200
+          path: artifact/*.zip
+          if-no-files-found: error
