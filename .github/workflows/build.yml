@@ -38,7 +38,7 @@ env:
   TARBALL_TARGET:  gfx120X-all    # TheRock tarball family that contains gfx1200
   REF:             ${{ inputs.llamacpp_ref || '' }}
   FALLBACK:        ${{ inputs.fallback == false && 'false' || 'true' }}
-  ROCM_VERSION:    ${{ inputs.rocm_version || '10.2.0' }}
+  ROCM_VERSION:    ${{ inputs.rocm_version || '10.4.0' }}
   ROCM_URL:        ${{ inputs.rocm_url || 'https://nightly.repo.amd.com/rocm/core/tarball/therock-dist-windows-gfx120X-all-10.4.0a20261204.tar.gz' }}
   GH_TOKEN:        ${{ github.token }}
 
@@ -50,6 +50,11 @@ jobs:
     timeout-minutes: 240
 
     steps:
+    # MUST be first: this checkout targets the workspace root and cleans it,
+    # which would delete the boosts/ and llama.cpp/ checkouts if it ran later.
+    - name: Checkout this repo (for the fix patch)
+      uses: actions/checkout@v4
+
     # Keep line endings exactly as in the repos, or `git am` can fail on CRLF.
     - name: Disable line-ending conversion
       shell: bash
@@ -80,13 +85,6 @@ jobs:
         repository: ggml-org/llama.cpp
         path: llama.cpp
         fetch-depth: 0
-
-    - name: Checkout this repo (for the fix patch)
-      uses: actions/checkout@v4
-
-    - name: Disable line-ending conversion
-      shell: bash
-      run: git config --global core.autocrlf false
 
     - name: Apply rdna-boosts patches
       shell: bash
@@ -155,7 +153,7 @@ jobs:
       working-directory: llama.cpp
       run: |
         git apply -v "$GITHUB_WORKSPACE/0001-fix-kv-region-windows-includes.patch"
-          
+
     - name: Download and extract ROCm (TheRock)
       shell: pwsh
       run: |
