@@ -19,7 +19,7 @@ on:
         default: ""
       rocm_version:
         description: "TheRock ROCm version (stable channel)"
-        default: "10.2.0"
+        default: "10.4.0"
       rocm_url:
         description: "Optional full tarball URL; overrides rocm_version (use for a nightly)"
         default: ""
@@ -91,7 +91,7 @@ jobs:
     - name: Apply rdna-boosts patches
       shell: bash
       run: |
-        FORK=$(jq -r .base boosts/release.json)
+        FORK=$(jq -r .base release.json)
         cd llama.cpp
         git config user.name ci
         git config user.email ci@example.com
