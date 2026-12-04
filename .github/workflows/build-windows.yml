@@ -56,9 +56,10 @@ jobs:
             "rocm-sdk-core==$env:ROCM_VERSION" `
             "rocm-sdk-devel==$env:ROCM_VERSION" `
             "rocm-sdk-libraries==$env:ROCM_VERSION" `
-            "rocm-sdk-device-$env:GPU_TARGET==$env:ROCM_VERSION" `
-            "cmake" "ninja"
+            "rocm-sdk-device-$env:GPU_TARGET==$env:ROCM_VERSION"
           if ($LASTEXITCODE -ne 0) { throw 'ROCm SDK install failed' }
+          & "$env:VENV\Scripts\python.exe" -m pip install "cmake" "ninja"
+          if ($LASTEXITCODE -ne 0) { throw 'cmake/ninja install failed' }
           & "$env:VENV\Scripts\rocm-sdk.exe" init
           if ($LASTEXITCODE -ne 0) { throw 'rocm-sdk init failed' }
 
