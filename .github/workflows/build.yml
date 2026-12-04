@@ -91,7 +91,27 @@ jobs:
     - name: Apply rdna-boosts patches
       shell: bash
       run: |
-        FORK=$(jq -r .base release.json)
+        TAG="${{ steps.boosts.outputs.tag }}"
+
+        echo "--- boosts checkout (tag $TAG) ---"
+        ls -la boosts | head -40
+        ls boosts/patches 2>/dev/null | head -30 || echo "no boosts/patches dir"
+
+        # Fork point: prefer release.json, else parse it from the tag (v<N>-<fork>-r<N>).
+        FORK=""
+        if [ -f boosts/release.json ]; then
+          FORK=$(jq -r .base boosts/release.json)
+        fi
+        if [ -z "$FORK" ] || [ "$FORK" = "null" ]; then
+          FORK=$(echo "$TAG" | sed -nE 's/^v[0-9]+-([0-9a-f]+)-r[0-9]+$/\1/p')
+          echo "::warning::release.json missing or has no .base; using fork point '$FORK' parsed from tag '$TAG'"
+        fi
+        if [ -z "$FORK" ]; then
+          echo "::error::Could not determine llama.cpp fork point (no release.json, tag '$TAG' not in v<N>-<fork>-r<N> form)"
+          exit 1
+        fi
+        echo "Using fork point: $FORK"
+
         cd llama.cpp
         git config user.name ci
         git config user.email ci@example.com
@@ -125,7 +145,7 @@ jobs:
         fi
 
         echo "LLAMA_SHA=$BASE" >> "$GITHUB_ENV"
-        echo "BOOSTS_TAG=${{ steps.boosts.outputs.tag }}" >> "$GITHUB_ENV"
+        echo "BOOSTS_TAG=$TAG" >> "$GITHUB_ENV"
         echo "BOOSTS_SHA=$(git -C ../boosts rev-parse --short=9 HEAD)" >> "$GITHUB_ENV"
         echo "Patched tree: $(git rev-parse 'HEAD^{tree}')   (the release page lists the canonical tree to compare)"
         git log --oneline -25
